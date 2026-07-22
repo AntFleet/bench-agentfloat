@@ -16,9 +16,13 @@ export interface StrategyResult {
   score: bigint;
 }
 
-// Custom X Layer chain definition (dynamically configured via env)
+// X Layer chain — dynamically configured from env. NOTE: this is NOT a static
+// testnet definition; `id` and `rpcUrls` are built from CONFIG, so on mainnet
+// (chainId 196) this chain object points at the mainnet RPC. The transport below
+// passes CONFIG.rpcUrl explicitly so there's zero ambiguity about which chain is
+// being polled.
 const isMainnet = CONFIG.chainId === 196;
-export const xLayerTestnetChain = {
+export const xLayerChain = {
   id: CONFIG.chainId,
   name: isMainnet ? 'X Layer Mainnet' : 'X Layer Testnet',
   nativeCurrency: {
@@ -38,16 +42,20 @@ export const xLayerTestnetChain = {
   },
 };
 
+// Back-compat alias — several modules still import the old (misleading) name.
+/** @deprecated misleading legacy name; use `xLayerChain`. */
+export const xLayerTestnetChain = xLayerChain;
+
 const publicClient = createPublicClient({
-  chain: xLayerTestnetChain,
-  transport: http(),
+  chain: xLayerChain,
+  transport: http(CONFIG.rpcUrl),
 });
 
 const account = privateKeyToAccount(CONFIG.promoterPrivateKey as `0x${string}`);
 const walletClient = createWalletClient({
   account,
-  chain: xLayerTestnetChain,
-  transport: http(),
+  chain: xLayerChain,
+  transport: http(CONFIG.rpcUrl),
 });
 
 export async function scoreStrategies() {
@@ -106,28 +114,32 @@ export async function scoreStrategies() {
 
       console.log(`[Scorer] Strategy #${id} (${name}): currentValue=${currentValue}, totalDeposited=${totalDeposited}, score=${score}`);
 
-      // Post score to contract
-      try {
-        const hash = await walletClient.writeContract({
-          address: vaultAddress,
-          abi: FLOAT_VAULT_ABI,
-          functionName: 'postScore',
-          args: [id, score],
-          gasPrice: 100000000n, // 0.1 gwei legacy gas price
-        });
-        console.log(`[Scorer] Posted score for Strategy #${id}. Tx Hash: ${hash}`);
-        
-        // Wait for transaction to be mined to prevent nonce collision
-        await publicClient.waitForTransactionReceipt({ hash });
-      } catch (txError) {
-        console.error(`[Scorer] Failed to post score for Strategy #${id}:`, txError);
+      // Post score to contract (skipped entirely in read-only mode, e.g. cloud)
+      if (CONFIG.chainWritesEnabled) {
+        try {
+          const hash = await walletClient.writeContract({
+            address: vaultAddress,
+            abi: FLOAT_VAULT_ABI,
+            functionName: 'postScore',
+            args: [id, score],
+            gasPrice: 100000000n, // 0.1 gwei legacy gas price
+          });
+          console.log(`[Scorer] Posted score for Strategy #${id}. Tx Hash: ${hash}`);
+
+          // Wait for transaction to be mined to prevent nonce collision
+          await publicClient.waitForTransactionReceipt({ hash });
+        } catch (txError) {
+          console.error(`[Scorer] Failed to post score for Strategy #${id}:`, txError);
+        }
+      } else {
+        console.log(`[Scorer] read-only: computed score ${score} for Strategy #${id} (on-chain post skipped)`);
       }
 
       // Log score to ~/brain/raw/agentfloat-strategy-scores.md
       const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
       const logLine = `[${timestamp}] epoch=${currentBlock} strategy=${id} (${name}) score=${score} active=${isActive}\n`;
 
-      const brainDir = '/Users/gadgetplug/brain/raw';
+      const brainDir = path.join(CONFIG.brainPath, 'raw');
       const scoreFilePath = path.join(brainDir, 'agentfloat-strategy-scores.md');
 
       try {

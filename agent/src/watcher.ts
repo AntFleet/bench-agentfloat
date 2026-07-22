@@ -1,11 +1,12 @@
 import { createPublicClient, http } from 'viem';
-import { xLayerTestnetChain } from './scorer';
+import { xLayerChain } from './scorer';
 import { CONFIG, loadOperationalConfig } from './config';
 import { scoreStrategies } from './scorer';
 import { checkPromotions, tickActiveAge } from './promoter';
 import { consolidate } from './consolidator';
 import { runOrchestrator } from './orchestrator';
 import { runApprover } from './approver';
+import { runCritic } from './critic';
 import { syncFromBrain } from './store';
 import { runDeployer } from './deployer';
 
@@ -14,8 +15,8 @@ export async function startWatcher() {
   console.log(`[Watcher] Connecting to X Layer ${isMainnet ? 'mainnet' : 'testnet'} at ${CONFIG.rpcUrl}...`);
 
   const publicClient = createPublicClient({
-    chain: xLayerTestnetChain,
-    transport: http(),
+    chain: xLayerChain,
+    transport: http(CONFIG.rpcUrl),
   });
 
   let lastBlock = 0n;
@@ -73,6 +74,15 @@ export async function startWatcher() {
           console.warn(`[Watcher] Approver failed (non-fatal): ${(err as Error).message}`);
         }
 
+        // Critic loop — if on testnet, run the LLM-based critic against pending proposals that have aged.
+        if (CONFIG.chainId === 1952) {
+          try {
+            await runCritic();
+          } catch (err) {
+            console.warn(`[Watcher] Critic failed (non-fatal): ${(err as Error).message}`);
+          }
+        }
+
         // API layer — sync brain markdown into SQLite so the dashboard can read state.
         // Cheap and idempotent. Markdown stays source of truth; DB is the read replica.
         try {
@@ -106,12 +116,12 @@ export async function startWatcher() {
         // Runs detached so it doesn't block the scoring loop.
         const orchCadence = opCfg.scoring.orchestrateEveryEpochs;
         if (
-          process.env.GROQ_API_KEY &&
+          process.env.BANKR_LLM_KEY &&
           !orchestratorBusy &&
           epochCount - lastOrchestratedEpoch >= orchCadence
         ) {
           console.log(
-            `[Watcher] Orchestrator firing (epoch ${epochCount}, cadence=${orchCadence}) — Groq llama-3.3 reading brain...`,
+            `[Watcher] Orchestrator firing (epoch ${epochCount}, cadence=${orchCadence}) — LLM gateway reading brain...`,
           );
           orchestratorBusy = true;
           lastOrchestratedEpoch = epochCount;

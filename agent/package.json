@@ -10,6 +10,7 @@
     "consolidate": "ts-node src/consolidator.ts",
     "orchestrate": "ts-node src/orchestrator.ts",
     "approve": "ts-node src/approver.ts",
+    "critic": "ts-node src/critic.ts",
     "deploy-proposals": "ts-node src/deployer.ts"
   },
   "dependencies": {
@@ -18,6 +19,7 @@
     "dotenv": "^16.4.5",
     "gray-matter": "^4.0.3",
     "groq-sdk": "^1.2.0",
+    "openai": "^6.39.1",
     "siwe": "^3.0.0",
     "viem": "^2.13.0"
   },

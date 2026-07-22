@@ -33,7 +33,8 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 
-const PORT = parseInt(process.env.AGENTFLOAT_API_PORT || '4000', 10);
+// Railway/Fly inject PORT; fall back to the agent-specific var, then 4000 (local).
+const PORT = parseInt(process.env.PORT || process.env.AGENTFLOAT_API_PORT || '4000', 10);
 const ALLOWED_ORIGIN = process.env.DASHBOARD_ORIGIN || '*';
 const BRAIN_PATH = process.env.BRAIN_PATH || path.join(os.homedir(), 'brain');
 
@@ -46,14 +47,21 @@ const ADMIN_WALLETS = (process.env.ADMIN_WALLETS || '')
 
 function send(res: http.ServerResponse, status: number, body: unknown) {
   const json = JSON.stringify(body);
-  res.writeHead(status, {
+  const headers: Record<string, string | number> = {
     'content-type': 'application/json',
     'access-control-allow-origin': ALLOWED_ORIGIN,
     'access-control-allow-methods': 'GET,POST,OPTIONS',
     'access-control-allow-headers': 'content-type, authorization',
-    'access-control-allow-credentials': 'true',
     'content-length': Buffer.byteLength(json),
-  });
+  };
+  // Never pair credentialed CORS with a wildcard origin: browsers reject the
+  // combination, and emitting it would let ANY origin make credentialed requests
+  // to the admin endpoints (/api/mode, /api/proposals/*). Only allow credentials
+  // when the operator pins a concrete origin via DASHBOARD_ORIGIN.
+  if (ALLOWED_ORIGIN !== '*') {
+    headers['access-control-allow-credentials'] = 'true';
+  }
+  res.writeHead(status, headers);
   res.end(json);
 }
 
@@ -85,6 +93,30 @@ function isAdmin(wallet: string): boolean {
 
 // ─── route handlers ───────────────────────────────────────────────────────
 
+// Test counts are read from a forge-generated summary, never hardcoded — so the
+// API can't drift from the real `forge test` result. Returns nulls when the
+// summary isn't present (the dashboard renders that as "—") rather than asserting
+// a fabricated number. Generate via `npm run test:summary` in contracts/.
+function readTestSummary(): { passed: number | null; total: number | null } {
+  const candidates = [
+    process.env.TEST_SUMMARY_PATH,
+    path.resolve(__dirname, '../../contracts/.test-summary.json'),
+  ].filter(Boolean) as string[];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+        if (typeof j.passed === 'number' && typeof j.total === 'number') {
+          return { passed: j.passed, total: j.total };
+        }
+      }
+    } catch {
+      /* fall through to null */
+    }
+  }
+  return { passed: null, total: null };
+}
+
 function buildState() {
   const mode = loadOperatingMode();
   const proposals = getAllProposals();
@@ -92,6 +124,7 @@ function buildState() {
   const scoreCount = getScoreCount();
   const lastEpochAt = getLastScoreTs();
   const agentAlive = lastEpochAt ? Date.now() - new Date(lastEpochAt).getTime() < 10 * 60_000 : false;
+  const testSummary = readTestSummary();
 
   return {
     mode: {
@@ -112,8 +145,8 @@ function buildState() {
       totalEpochs: scoreCount,
       totalProposals: proposals.length,
       totalPromotions: proposals.filter((p: any) => p.status === 'executed').length,
-      testsPassed: 8,
-      testsTotal: 8,
+      testsPassed: testSummary.passed,
+      testsTotal: testSummary.total,
     },
     contracts: {
       vault:
@@ -194,6 +227,41 @@ function updateProposalStatus(proposalId: string, status: string, decisionReason
   return true;
 }
 
+function getJournalEntries(limit = 10): { title: string; content: string; date: string }[] {
+  const journalDir = path.join(BRAIN_PATH, 'journal');
+  if (!fs.existsSync(journalDir)) return [];
+
+  const files = fs.readdirSync(journalDir)
+    .filter((f) => f.endsWith('.md'))
+    .sort()
+    .reverse();
+
+  const entries: { title: string; content: string; date: string }[] = [];
+
+  for (const file of files) {
+    const date = file.replace('.md', '');
+    const filepath = path.join(journalDir, file);
+    try {
+      const raw = fs.readFileSync(filepath, 'utf8');
+      const sections = raw.split(/(?:\r?\n|^)##\s+/);
+      for (const sec of sections) {
+        const trimmed = sec.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+
+        const lines = trimmed.split('\n');
+        const title = lines[0].trim();
+        const content = lines.slice(1).join('\n').trim();
+        
+        entries.push({ title, content, date });
+        if (entries.length >= limit) return entries;
+      }
+    } catch (err) {
+      console.warn(`[api] Failed to read journal ${file}:`, err);
+    }
+  }
+  return entries;
+}
+
 // ─── server ───────────────────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
@@ -208,6 +276,11 @@ const server = http.createServer(async (req, res) => {
     // ── Public reads ─────────────────────────────────────────────────────
     if (req.method === 'GET' && pathname === '/api/health') {
       return send(res, 200, { ok: true, ts: new Date().toISOString() });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/journal') {
+      const limit = parseInt(url.searchParams.get('limit') || '10', 10);
+      return send(res, 200, { journal: getJournalEntries(limit) });
     }
 
     if (req.method === 'GET' && pathname === '/api/state') {
